@@ -1,0 +1,56 @@
+name: Update MHLW RSS
+
+on:
+  schedule:
+    # 平日 9時・12時・15時・18時（日本時間）に実行（UTC指定のため-9時間）
+    - cron: "0 0,3,6,9 * * 1-5"
+  workflow_dispatch: # 手動テスト実行ボタンを有効化
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: リポジトリを取得
+        uses: actions/checkout@v4
+
+      - name: Pythonを準備
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 必要なライブラリをインストール
+        run: pip install requests beautifulsoup4
+
+      - name: RSSを生成
+        run: python make_rss.py
+
+      - name: 履歴ファイル（history.json）に更新があれば保存
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add history.json
+          git diff --cached --quiet || (git commit -m "Update RSS history" && git push)
+
+      - name: GitHub Pagesを準備
+        uses: actions/configure-pages@v4
+
+      - name: RSSファイルをアップロード
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: "./public"
+
+      - name: GitHub Pagesへ公開
+        id: deployment
+        uses: actions/deploy-pages@v4
