@@ -2,6 +2,8 @@ import csv
 import json
 import os
 import re
+import posixpath
+from urllib.parse import unquote, quote
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
@@ -23,7 +25,11 @@ SESSION.headers.update({'User-Agent': 'SafetyRSSMonitor/1.0 (public-page monitor
 
 
 def normalize(url):
-    return urldefrag(url)[0].strip()
+    # Remove fragments, stray whitespace and percent-encode Japanese/spaces in paths.
+    url = urldefrag(url.strip())[0]
+    parts = urlparse(url)
+    path = quote(unquote(parts.path).strip(), safe="/!$&'()*+,;=:@-._~%")
+    return parts._replace(path=path).geturl()
 
 
 def read_json(path, default):
@@ -66,12 +72,24 @@ def fetch(url):
     return BeautifulSoup(response.text, 'html.parser')
 
 
+def content_area(soup):
+    # Avoid menus, footer, breadcrumb and other site-wide navigation.
+    for selector in ('main', 'article', '#main', '#content', '.main', '#contents', '.contents'):
+        area = soup.select_one(selector)
+        if area and len(area.find_all('a', href=True)) >= 3:
+            return area
+    body = soup.body or soup
+    for element in body.select('header, footer, nav, aside, .breadcrumb, #breadcrumb'):
+        element.decompose()
+    return body
+
+
 def links(soup, base, host, scope=None):
     output = {}
-    area = scope if scope is not None else (soup.select_one('main, article, #main, #content, .main') or soup)
+    area = scope if scope is not None else content_area(soup)
     for a in area.find_all('a', href=True):
         href = a['href'].strip()
-        if not href or href.startswith(('javascript:', 'mailto:', 'tel:')):
+        if not href or href.lower().startswith(('javascript:', 'mailto:', 'tel:', '#')):
             continue
         url = normalize(urljoin(base, href))
         parsed = urlparse(url)
@@ -80,7 +98,7 @@ def links(soup, base, host, scope=None):
         if url == normalize(base) or re.search(r'\.(?:jpg|jpeg|png|gif|svg|css|js|zip)(?:$|\?)', parsed.path, re.I):
             continue
         text = a.get_text(' ', strip=True) or a.get('title', '').strip()
-        if text:
+        if text and not any(w in text for w in ('ページの先頭', 'サイトマップ', 'お問い合わせ', '前のページに戻る')):
             output.setdefault(url, text[:180])
     return output
 
@@ -88,12 +106,15 @@ def links(soup, base, host, scope=None):
 def parent_links(target, soup):
     host = urlparse(target['url']).hostname
     if target['id'] == LEGACY_ID:
-        # Preserve the original six-column safety-subcommittee table behavior.
         return {}
     found = links(soup, target['url'], host)
-    return {url: text for url, text in found.items()
-            if urlparse(url).path.lower().endswith(('.html', '.htm'))
-            and not any(word in text for word in ('ページの先頭', '戻る', 'ホーム', 'サイトマップ', 'お問い合わせ'))}
+    # The MHLW index links to individual meeting pages. NPA also embeds PDF
+    # documents directly on its index, which must be monitored as items.
+    if target['id'] == '001':
+        return {u: t for u, t in found.items()
+                if urlparse(u).path.lower().endswith(('.html', '.htm'))
+                and '/stf/' in urlparse(u).path}
+    return found
 
 
 def legacy_items(soup, base):
@@ -165,7 +186,7 @@ def main():
                 current[url] = {'title': '新しい個別ページ: ' + text,
                                 'description': target['name']}
         if target['depth'] == 2:
-            children = parents if tid != LEGACY_ID else {
+            children = {u: t for u, t in parents.items() if urlparse(u).path.lower().endswith(('.html', '.htm'))} if tid != LEGACY_ID else {
                 url: data['title'] for url, data in current.items()
                 if urlparse(url).path.endswith(('.html', '.htm'))}
             if len(children) > MAX_CHILDREN:
@@ -184,14 +205,20 @@ def main():
         # A new source is baselined without emitting old links. A failed child fetch
         # does not remove previous observations, avoiding a later false alert.
         old_seen = set(previous.get('seen', []))
+        # First run after this parser upgrade: baseline newly supported NPA PDF links.
+        # This prevents historical PDF links from appearing as thousands of new items.
+        if tid == '003' and previous.get('parser_version', 1) < 2:
+            state[tid] = {'initialized': True, 'seen': sorted(old_seen | set(current)), 'parser_version': 2}
+            print(f'Parser migration baseline [{tid}]: {len(current)} links')
+            continue
         if not previous.get('initialized'):
-            state[tid] = {'initialized': True, 'seen': sorted(current)}
+            state[tid] = {'initialized': True, 'seen': sorted(current), 'parser_version': 2}
             print(f'Baseline [{tid}]: {len(current)} links')
             continue
         for url, data in current.items():
             if url not in old_seen:
                 new_events.append((tid, url, data))
-        state[tid] = {'initialized': True, 'seen': sorted(old_seen | set(current))}
+        state[tid] = {'initialized': True, 'seen': sorted(old_seen | set(current)), 'parser_version': 2}
     if not successes:
         raise RuntimeError('All parent pages failed; not updating state or RSS')
     # Keep original history keys and timestamps intact. Add only new events.
