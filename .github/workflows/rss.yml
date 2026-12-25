@@ -40,7 +40,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add history.json
+          git add history.json monitor_state.json
           git diff --cached --quiet || (git commit -m "Update RSS history" && git push)
 
       - name: GitHub Pagesを準備
